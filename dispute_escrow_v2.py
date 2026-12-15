@@ -1,134 +1,224 @@
-# v0.4.0
-# { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
+# { "Depends": "py-genlayer:test" }
 
-import genlayer as gl
-from genlayer.types import *
+from genlayer import *
+from dataclasses import dataclass
 import json
 
 
-class DisputeEscrow(gl.contract.Contract):
-    buyer: str
-    seller: str
-    task_description: str
+@allow_storage
+@dataclass
+class Escrow:
+    buyer: Address
+    seller: Address
     amount: u256
-    submission_url: str
-    status: str  # FUNDED, SUBMITTED, DISPUTED, SETTLED, REFUNDED
-    winner: str
-    resolution_reason: str
-    buyer_refund: u256
-    seller_payout: u256
+    funded_amount: u256
+    status: str  # AWAITING_FUNDS, FUNDED, SUBMITTED, DISPUTED, SETTLED, REFUNDED
+    description: str
+    work_submission: str
+    dispute_reason: str
+    resolution_note: str
 
-    def __init__(self, seller: str, task_description: str, amount: int):
-        if amount <= 0:
-            raise Exception("Amount must be greater than zero")
-        self.buyer = str(gl.message.sender_address)
-        self.seller = seller
-        self.task_description = task_description
-        self.amount = u256(amount)
-        self.submission_url = ""
-        self.status = "FUNDED"
-        self.winner = ""
-        self.resolution_reason = ""
-        self.buyer_refund = u256(0)
-        self.seller_payout = u256(0)
+
+class DisputeEscrow(gl.Contract):
+    escrows: TreeMap[u256, Escrow]
+    next_id: u256
+
+    def __init__(self):
+        self.next_id = u256(1)
 
     @gl.public.write
-    def submit_work(self, url: str) -> None:
-        if str(gl.message.sender_address).lower() != self.seller.lower():
+    def create_escrow(self, seller: str, amount: u256, description: str) -> u256:
+        if amount <= u256(0):
+            raise Exception("Escrow amount must be greater than zero")
+
+        buyer_addr = gl.message.sender_address
+        seller_addr = Address(seller)
+
+        if buyer_addr == seller_addr:
+            raise Exception("Buyer and seller cannot be the same address")
+
+        escrow_id = self.next_id
+        self.next_id = escrow_id + u256(1)
+
+        self.escrows[escrow_id] = Escrow(
+            buyer=buyer_addr,
+            seller=seller_addr,
+            amount=amount,
+            funded_amount=u256(0),
+            status="AWAITING_FUNDS",
+            description=description,
+            work_submission="",
+            dispute_reason="",
+            resolution_note="",
+        )
+        return escrow_id
+
+    @gl.public.write.payable
+    def fund_escrow(self, escrow_id: u256):
+        if escrow_id not in self.escrows:
+            raise Exception("Escrow not found")
+
+        escrow = self.escrows[escrow_id]
+
+        if escrow.status != "AWAITING_FUNDS":
+            raise Exception("Escrow is not awaiting funds")
+
+        if gl.message.sender_address != escrow.buyer:
+            raise Exception("Only the assigned buyer can fund this escrow")
+
+        deposit = gl.message.value
+        if deposit != escrow.amount:
+            raise Exception("Deposit value must strictly match the escrow amount")
+
+        escrow.funded_amount = deposit
+        escrow.status = "FUNDED"
+        self.escrows[escrow_id] = escrow
+
+    @gl.public.write
+    def submit_work(self, escrow_id: u256, work_proof: str):
+        if escrow_id not in self.escrows:
+            raise Exception("Escrow not found")
+
+        escrow = self.escrows[escrow_id]
+
+        if gl.message.sender_address != escrow.seller:
             raise Exception("Only the assigned seller can submit work")
-        if self.status != "FUNDED":
-            raise Exception("Work can only be submitted in FUNDED state")
-        if not url.startswith("http"):
-            raise Exception("Invalid submission URL")
 
-        self.submission_url = url
-        self.status = "SUBMITTED"
+        if escrow.status != "FUNDED" or escrow.funded_amount != escrow.amount:
+            raise Exception("Cannot submit work on an unfunded escrow")
 
-    @gl.public.write
-    def approve_and_settle(self) -> None:
-        if str(gl.message.sender_address).lower() != self.buyer.lower():
-            raise Exception("Only the buyer can approve work")
-        if self.status != "SUBMITTED":
-            raise Exception("No submitted work to approve")
+        if not work_proof.strip():
+            raise Exception("Work submission proof cannot be empty")
 
-        self.winner = "seller"
-        self.resolution_reason = "Approved directly by buyer"
-        self.seller_payout = self.amount
-        self.buyer_refund = u256(0)
-        self.status = "SETTLED"
+        escrow.work_submission = work_proof
+        escrow.status = "SUBMITTED"
+        self.escrows[escrow_id] = escrow
 
     @gl.public.write
-    def raise_dispute(self) -> None:
-        if str(gl.message.sender_address).lower() != self.buyer.lower():
-            raise Exception("Only the buyer can raise a dispute")
-        if self.status != "SUBMITTED":
-            raise Exception("Dispute can only be raised after work is submitted")
+    def approve(self, escrow_id: u256):
+        if escrow_id not in self.escrows:
+            raise Exception("Escrow not found")
 
-        self.status = "DISPUTED"
+        escrow = self.escrows[escrow_id]
+
+        if gl.message.sender_address != escrow.buyer:
+            raise Exception("Only the buyer can approve and release funds")
+
+        if escrow.status != "SUBMITTED":
+            raise Exception("Escrow must be in SUBMITTED state to approve")
+
+        if escrow.funded_amount != escrow.amount or escrow.funded_amount <= u256(0):
+            raise Exception("Escrow is not properly funded; settlement blocked")
+
+        # Checks-Effects-Interactions: State aur balance transfer se pehle update karein
+        payout = escrow.funded_amount
+        seller_addr = escrow.seller
+
+        escrow.funded_amount = u256(0)
+        escrow.status = "SETTLED"
+        escrow.resolution_note = "Approved by buyer; full payout transferred to seller."
+        self.escrows[escrow_id] = escrow
+
+        # Actual on-chain transfer
+        gl.transfer(seller_addr, payout)
 
     @gl.public.write
-    def resolve_dispute(self) -> None:
-        if self.status != "DISPUTED":
-            raise Exception("Contract is not in DISPUTED state")
+    def open_dispute(self, escrow_id: u256, reason: str):
+        if escrow_id not in self.escrows:
+            raise Exception("Escrow not found")
 
-        url = self.submission_url
-        task = self.task_description
+        escrow = self.escrows[escrow_id]
+        sender = gl.message.sender_address
 
-        def evaluate_submission() -> str:
-            web_content = gl.nondet.web.render(url, mode="text")
-            prompt = (
-                "You are an impartial escrow arbitrator.\n"
-                f"Task requirement: {task}\n"
-                f"Submitted work content (excerpt): {web_content[:4000]}\n\n"
-                "Decide whether the submitted work substantially satisfies the task requirement. "
-                "Respond ONLY with valid JSON in this exact format:\n"
-                '{"winner": "seller" or "buyer", "reason": "short objective explanation"}'
-            )
-            result = gl.nondet.exec_prompt(prompt)
-            cleaned = result.strip()
-            if cleaned.startswith("```json"):
-                cleaned = cleaned[7:]
-            elif cleaned.startswith("```"):
-                cleaned = cleaned[3:]
-            if cleaned.endswith("```"):
-                cleaned = cleaned[:-3]
-            cleaned = cleaned.strip()
+        if sender != escrow.buyer and sender != escrow.seller:
+            raise Exception("Only buyer or seller can open a dispute")
 
-            parsed = json.loads(cleaned)
-            winner = str(parsed.get("winner", "")).lower()
-            if winner not in ("seller", "buyer"):
-                raise Exception("Invalid winner in LLM output")
-            return json.dumps({
-                "winner": winner,
-                "reason": str(parsed.get("reason", ""))[:300],
-            })
+        if escrow.status != "SUBMITTED" or escrow.funded_amount != escrow.amount:
+            raise Exception("Dispute can only be opened on a funded, submitted escrow")
 
-        verdict_json = gl.eq_principle.strict_eq(evaluate_submission)
-        verdict = json.loads(verdict_json)
+        escrow.dispute_reason = reason
+        escrow.status = "DISPUTED"
+        self.escrows[escrow_id] = escrow
 
-        self.winner = verdict["winner"]
-        self.resolution_reason = verdict["reason"]
+    @gl.public.write
+    def resolve_dispute(self, escrow_id: u256):
+        if escrow_id not in self.escrows:
+            raise Exception("Escrow not found")
 
-        if self.winner == "seller":
-            self.seller_payout = self.amount
-            self.buyer_refund = u256(0)
-            self.status = "SETTLED"
+        escrow = self.escrows[escrow_id]
+
+        if escrow.status != "DISPUTED":
+            raise Exception("Escrow is not in DISPUTED state")
+
+        if escrow.funded_amount != escrow.amount or escrow.funded_amount <= u256(0):
+            raise Exception("Escrow lacks locked funds for dispute settlement")
+
+        prompt = f"""
+You are a neutral dispute arbiter for a freelance/service escrow contract.
+Evaluate whether the submitted work fulfills the agreed description.
+
+Escrow Description: {escrow.description}
+Seller Work Submission: {escrow.work_submission}
+Dispute Reason: {escrow.dispute_reason}
+
+Respond strictly in valid JSON with this exact format:
+{{"winner": "SELLER" or "BUYER", "reason": "short explanation"}}
+"""
+
+        def evaluate() -> str:
+            return gl.nondet.exec_prompt(prompt)
+
+        raw_result = gl.eq_principle.prompt_non_comparative(
+            evaluate,
+            task="Judge the escrow dispute and decide whether SELLER or BUYER is entitled to the locked funds.",
+            criteria="Response must be valid JSON containing 'winner' ('SELLER' or 'BUYER') and 'reason'.",
+        )
+
+        cleaned = raw_result.strip()
+        if cleaned.startswith("```json"):
+            cleaned = cleaned[7:]
+        if cleaned.startswith("```"):
+            cleaned = cleaned[3:]
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+
+        verdict = json.loads(cleaned.strip())
+        winner = str(verdict.get("winner", "")).upper()
+        reason = str(verdict.get("reason", "Resolved via GenLayer equivalence principle"))
+
+        payout = escrow.funded_amount
+        escrow.funded_amount = u256(0)
+        escrow.resolution_note = reason
+
+        if winner == "SELLER":
+            escrow.status = "SETTLED"
+            recipient = escrow.seller
+        elif winner == "BUYER":
+            escrow.status = "REFUNDED"
+            recipient = escrow.buyer
         else:
-            self.buyer_refund = self.amount
-            self.seller_payout = u256(0)
-            self.status = "REFUNDED"
+            raise Exception("Invalid arbiter verdict; must be SELLER or BUYER")
+
+        self.escrows[escrow_id] = escrow
+
+        # Actual fund transfer to the entitled party
+        gl.transfer(recipient, payout)
 
     @gl.public.view
-    def get_details(self) -> str:
-        return json.dumps({
-            "buyer": self.buyer,
-            "seller": self.seller,
-            "task_description": self.task_description,
-            "amount": int(self.amount),
-            "submission_url": self.submission_url,
-            "status": self.status,
-            "winner": self.winner,
-            "resolution_reason": self.resolution_reason,
-            "buyer_refund": int(self.buyer_refund),
-            "seller_payout": int(self.seller_payout),
-        })
+    def get_escrow(self, escrow_id: u256) -> dict:
+        if escrow_id not in self.escrows:
+            raise Exception("Escrow not found")
+
+        e = self.escrows[escrow_id]
+        return {
+            "id": int(escrow_id),
+            "buyer": str(e.buyer),
+            "seller": str(e.seller),
+            "amount": int(e.amount),
+            "funded_amount": int(e.funded_amount),
+            "status": e.status,
+            "description": e.description,
+            "work_submission": e.work_submission,
+            "dispute_reason": e.dispute_reason,
+            "resolution_note": e.resolution_note,
+        }
